@@ -320,7 +320,7 @@ impl Helper {
 
                 let ny_py = ny * py;
 
-                // Narrow the x scanline conservatively using the plane slab when x spans >= 3 voxels.
+                // Narrow the x scanline conservatively using the plane slab when x spans >= 4 voxels.
                 let (x_start, x_end) = if nx == 0.0 {
                     let d = ny_py + nz_pz;
                     if (d < lower) | (d > upper) {
@@ -337,23 +337,26 @@ impl Helper {
                     let t1 = (upper + eps - base) * inv_nx;
                     let lo = fmin(t0, t1).floor() - 1.0;
                     let hi = fmax(t0, t1).ceil() + 1.0;
-                    if (lo > max_xf) | (hi < min_xf) {
+                    if lo.is_nan() || hi.is_nan() {
+                        (min_x, max_x)
+                    } else if (lo > max_xf) | (hi < min_xf) {
                         if y_started {
                             break;
                         }
                         continue;
+                    } else {
+                        let s = if lo <= min_xf {
+                            min_x
+                        } else {
+                            (lo as usize).max(min_x)
+                        };
+                        let e = if hi >= max_xf {
+                            max_x
+                        } else {
+                            (hi as usize).min(max_x)
+                        };
+                        (s, e)
                     }
-                    let s = if lo <= min_xf {
-                        min_x
-                    } else {
-                        (lo as usize).max(min_x)
-                    };
-                    let e = if hi >= max_xf {
-                        max_x
-                    } else {
-                        (hi as usize).min(max_x)
-                    };
-                    (s, e)
                 } else {
                     (min_x, max_x)
                 };
@@ -456,5 +459,173 @@ impl Progress {
     fn end(&mut self) {
         let mut stdout = std::io::stdout();
         stdout.execute(cursor::Show).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::{Vector2, Vector4};
+
+    fn reference_voxelize(mesh: &Mesh, resolution: u32) -> Vec<u128> {
+        let resolution = resolution as usize;
+        let mut voxels = vec![0u128; resolution * resolution * resolution / 128];
+        for triangle in &mesh.triangles {
+            let a = &mesh.vertices[triangle[0] as usize];
+            let b = &mesh.vertices[triangle[1] as usize];
+            let c = &mesh.vertices[triangle[2] as usize];
+
+            let n = (b - a).cross(&(c - a));
+            let signum = n.map(f32::signum);
+            let min = a.zip_zip_map(b, c, |a, b, c| a.min(b).min(c));
+            let max = a.zip_zip_map(b, c, |a, b, c| a.max(b).max(c));
+
+            let nd1 = n.sum();
+            let nda = n.dot(a);
+            let nds = n.dot(&signum);
+            let lower = nda - (nd1 + nds) * 0.5;
+            let upper = nda - (nd1 - nds) * 0.5;
+
+            let mut tests = [Vector4::zeros(); 9];
+            let tri = [a, b, c];
+            for i in 0..3 {
+                let pos = tri[i];
+                let edge = tri[(i + 1) % 3] - tri[i];
+                for axis in 0..3 {
+                    let b_ax = (axis + 1) % 3;
+                    let c_ax = (axis + 2) % 3;
+                    let en = Vector2::new(-edge[b_ax], edge[axis]) * signum[c_ax];
+                    let p = Vector2::new(pos[axis], pos[b_ax]);
+                    let d = en.dot(&p) - en.x.max(0.0) - en.y.max(0.0);
+                    tests[axis * 3 + i][axis] = en.x;
+                    tests[axis * 3 + i][b_ax] = en.y;
+                    tests[axis * 3 + i].w = d;
+                }
+            }
+
+            let min_u = min.map(|x| x as usize);
+            let max_u = max.map(|x| x as usize);
+            for z in min_u.z..=max_u.z {
+                let mut y_started = false;
+                for y in min_u.y..=max_u.y {
+                    let mut x_started = false;
+                    for x in min_u.x..=max_u.x {
+                        let p = Vec3::new(x as f32, y as f32, z as f32);
+                        let d = n.dot(&p);
+                        let intersects = d >= lower
+                            && d <= upper
+                            && tests.iter().all(|t| t.xyz().dot(&p) >= t.w);
+                        if intersects {
+                            let texel = (x + ((y + (z / 8) * resolution) / 4) * resolution) / 4;
+                            let bit = (x % 4) * 32 + (y % 4) + (z % 8) * 4;
+                            voxels[texel] |= 1u128 << bit;
+                        }
+                        if x_started && !intersects {
+                            break;
+                        }
+                        x_started = intersects;
+                    }
+                    if y_started && !x_started {
+                        break;
+                    }
+                    y_started = x_started;
+                }
+            }
+        }
+        voxels
+    }
+
+    #[test]
+    fn voxelize_mesh_matches_reference_on_edge_cases() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_f32 = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let resolution = 32u32;
+        let max_c = (resolution as f32).next_down();
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        let mut push_tri = |a: Vec3, b: Vec3, c: Vec3| {
+            let base = vertices.len() as i32;
+            vertices.push(a);
+            vertices.push(b);
+            vertices.push(c);
+            triangles.push([base, base + 1, base + 2]);
+        };
+
+        // Single-voxel, degenerate, axis-aligned, thin-slab, and general triangles.
+        for _ in 0..200 {
+            let p = Vec3::new(next_f32() * max_c, next_f32() * max_c, next_f32() * max_c);
+            push_tri(p, p, p);
+
+            let fx = p.x.floor();
+            let fy = p.y.floor();
+            let fz = p.z.floor();
+            push_tri(
+                Vec3::new(fx + 0.1, fy + 0.2, fz + 0.3),
+                Vec3::new(fx + 0.8, fy + 0.4, fz + 0.6),
+                Vec3::new(fx + 0.3, fy + 0.9, fz + 0.7),
+            );
+
+            // Axis-aligned (nx == 0)
+            push_tri(
+                p,
+                Vec3::new(p.x, next_f32() * max_c, next_f32() * max_c),
+                Vec3::new(p.x, next_f32() * max_c, next_f32() * max_c),
+            );
+
+            // Nearly parallel to X (tiny nx)
+            push_tri(
+                p,
+                Vec3::new(
+                    (p.x + 1e-6).min(max_c),
+                    next_f32() * max_c,
+                    next_f32() * max_c,
+                ),
+                Vec3::new(
+                    (p.x - 1e-6).max(0.0),
+                    next_f32() * max_c,
+                    next_f32() * max_c,
+                ),
+            );
+
+            // General triangle spanning multiple voxels (triggers slab clipping)
+            push_tri(
+                Vec3::new(next_f32() * max_c, next_f32() * max_c, next_f32() * max_c),
+                Vec3::new(next_f32() * max_c, next_f32() * max_c, next_f32() * max_c),
+                Vec3::new(next_f32() * max_c, next_f32() * max_c, next_f32() * max_c),
+            );
+        }
+
+        let mesh = Mesh {
+            vertices,
+            triangles,
+        };
+        let expected = reference_voxelize(&mesh, resolution);
+        let actual = voxelize_mesh(&mesh, resolution);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn voxelize_empty_and_single_triangle_meshes() {
+        let empty = Mesh {
+            vertices: vec![],
+            triangles: vec![],
+        };
+        assert_eq!(voxelize_mesh(&empty, 16), vec![0u128; 16 * 16 * 16 / 128]);
+
+        let single = Mesh {
+            vertices: vec![
+                Vec3::new(1.2, 2.3, 3.4),
+                Vec3::new(1.8, 2.7, 3.6),
+                Vec3::new(1.4, 2.9, 3.1),
+            ],
+            triangles: vec![[0, 1, 2]],
+        };
+        assert_eq!(voxelize_mesh(&single, 16), reference_voxelize(&single, 16));
     }
 }
